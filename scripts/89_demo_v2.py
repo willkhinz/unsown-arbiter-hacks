@@ -8,7 +8,10 @@ The film's labels are drawn here, at the points Blender wrote for every frame (a
 voiceover script's lines, so the video reads with the sound off and Will can read along when he records. No sound yet:
 --voice DIR (one file per line ID) is for later.
 
-    python3 scripts/89_demo_v2.py [out.mp4] [--no-labels] [--no-captions] [--until SECONDS]
+    python3 scripts/89_demo_v2.py [out.mp4] [--no-labels] [--no-captions] [--from SECONDS] [--until SECONDS] [--jobs 4]
+
+--jobs N encodes N stretches of the video at the same time and joins them (each starts on a keyframe, so nothing is
+encoded twice).
 """
 import bisect
 import json
@@ -22,10 +25,14 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 V1 = ROOT / "data/interim/arbiter_video"                  # v1 screen footage (step 86)
 FILM = ROOT / "data/interim/arbiter_video_v2/film"
-args = [a for a in sys.argv[1:] if not a.startswith("--")]
+VALUED = ("--until", "--from", "--jobs")
+opt = {a: sys.argv[i + 1] for i, a in enumerate(sys.argv) if a in VALUED}
+args = [a for i, a in enumerate(sys.argv) if i and not a.startswith("--") and sys.argv[i - 1] not in VALUED]
 flags = [a for a in sys.argv[1:] if a.startswith("--")]
 OUT = pathlib.Path(args[0]) if args else pathlib.Path.home() / "SI/arbiter/demo_v2.mp4"
-UNTIL = float(sys.argv[sys.argv.index("--until") + 1]) if "--until" in sys.argv else None
+UNTIL = float(opt["--until"]) if "--until" in opt else None
+START = float(opt.get("--from", 0))
+JOBS = int(opt.get("--jobs", 1))
 FPS, W, H = 30, 1920, 1080
 FW, FH, FX, FY = 1728, 972, 96, 16                         # v1's framing of screen footage
 BAND_Y = FY + FH
@@ -396,19 +403,42 @@ def compose(T):
     return fr
 
 
-if __name__ == "__main__":
-    end = min(TOTAL, UNTIL) if UNTIL else TOTAL
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+def encode(out, k0, k1):
+    """Frames k0 to k1 (not included) of the video."""
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
            "-vf", "setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709",
-           "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(OUT)]
+           "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
     enc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    n = int(round(end * FPS))
-    for k in range(n):
+    for k in range(k0, k1):
         enc.stdin.write(compose(k / FPS).tobytes())
         if k % 300 == 0:
             print(f"  {k / FPS:6.1f} s", flush=True)
     enc.stdin.close()
-    enc.wait()
-    print("wrote", OUT, f"{n / FPS:.1f} s, {OUT.stat().st_size / 1e6:.1f} MB")
+    assert enc.wait() == 0, f"ffmpeg failed on {out}"
+
+
+def encode_parts(out, k0, k1, jobs):
+    """The same, in `jobs` processes at once, each on its own stretch; the parts are then joined without re-encoding."""
+    cuts = [k0 + (k1 - k0) * j // jobs for j in range(jobs + 1)]
+    parts = [out.with_suffix(f".part{j}.mp4") for j in range(jobs)]
+    keep = [f for f in flags if f not in VALUED]
+    runs = [subprocess.Popen([sys.executable, __file__, str(q), "--from", str(cuts[j] / FPS), "--until", str(cuts[j + 1] / FPS), *keep])
+            for j, q in enumerate(parts)]
+    assert all(r.wait() == 0 for r in runs), "a part failed"
+    lst = out.with_suffix(".parts.txt")
+    lst.write_text("".join(f"file '{q.resolve()}'\n" for q in parts))
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy",
+                    "-movflags", "+faststart", str(out)], check=True)
+    for q in (*parts, lst):
+        q.unlink()
+
+
+if __name__ == "__main__":
+    end = min(TOTAL, UNTIL) if UNTIL else TOTAL
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    k0, k1 = int(round(START * FPS)), int(round(end * FPS))
+    if JOBS > 1:
+        encode_parts(OUT, k0, k1, JOBS)
+    else:
+        encode(OUT, k0, k1)
+    print("wrote", OUT, f"{(k1 - k0) / FPS:.1f} s, {OUT.stat().st_size / 1e6:.1f} MB")

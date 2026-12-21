@@ -8,8 +8,9 @@
                learned (sizes from the real gain shares).
   B3  21-30 s  One photo teaches it: the Jun 30 photo sweeps the fields, the examples of "unplanted" glow purple, threads
                rise from the fields and the forest grows: the model's 400 real trees (their real shapes).
-  B4  30-48 s  Tree 1 asks five questions: the orb climbs tree 1 along the field's real path (no, yes, no, yes, yes)
-               and its leaf nudges the chance up.
+  B4  30-48 s  Tree 1 asks five questions: the orb has merged into the trunk (its inputs stream in, its glass melts
+               away) and is now a light inside the tree, which climbs the field's real path (no, yes, no, yes, yes)
+               to its leaf, which nudges the chance up. The light leaves the leaf and is the orb again for B5.
   B5  48-60 s  400 trees: the trees are asked one after another; the leaf this field lands in lights up in each; three
                orbs (the site's three example fields) show their chance after every tree: 98%, 0% and 50%.
 
@@ -489,9 +490,10 @@ def tree_geom(nodes, base, scale, yaw, rr, jitter=0.06):
             "trunk": trunk, "edge": edge}
 
 
-def grow_mat(name, color, strength, grow_dur, flash=3.5, tip=2.5, dim=None, decay=2.6, trunk_soft=False):
+def grow_mat(name, color, strength, grow_dur, flash=3.5, tip=2.5, dim=None, decay=2.6, trunk_soft=False, light=None):
     """Light along the strands, revealed from the ground up from each strand's `t0` (the scene clock in the material),
-    a bright growing tip, and a flash at `tf` (when this tree is asked, in B5)."""
+    a bright growing tip, and a flash at `tf` (when this tree is asked, in B5). light(nt, lvl): more light on top of
+    that (tree 1: the light which climbs it)."""
     m, nt, out = lib.new_mat(name)
     clock = lib.value_node_clock(nt, t_end=T_END)
     lvl = lib.attr(nt, "lvl", "GEOMETRY").outputs["Fac"]
@@ -516,13 +518,21 @@ def grow_mat(name, color, strength, grow_dur, flash=3.5, tip=2.5, dim=None, deca
         s = lib.math_node(nt, "MULTIPLY", s, value_keys(nt, "dim", dim, 0, T_END))
     em = nt.nodes.new("ShaderNodeEmission")
     em.inputs["Color"].default_value = lin(color)
+    if light is not None:
+        more = light(nt, lvl)
+        s = lib.math_node(nt, "ADD", s, more)
+        hue = nt.nodes.new("ShaderNodeMix")
+        hue.data_type = "RGBA"
+        nt.links.new(lib.math_node(nt, "MULTIPLY", more, 1.5, clamp=True), hue.inputs["Factor"])
+        hue.inputs[6].default_value, hue.inputs[7].default_value = lin(color), lin(LIGHT)
+        nt.links.new(hue.outputs[2], em.inputs["Color"])
     nt.links.new(s, em.inputs["Strength"])
     tr = nt.nodes.new("ShaderNodeBsdfTransparent")
     nt.links.new(lib.mix_shader(nt, mask, tr.outputs[0], em.outputs[0]), out.inputs["Surface"])
     return m
 
 
-def glass_grow_mat(name, grow_dur, t0, fade=None):
+def glass_grow_mat(name, grow_dur, t0, fade=None, light=None):
     m, nt, out = lib.new_mat(name)
     clock = lib.value_node_clock(nt, t_end=T_END)
     lvl = lib.attr(nt, "lvl", "GEOMETRY").outputs["Fac"]
@@ -537,14 +547,20 @@ def glass_grow_mat(name, grow_dur, t0, fade=None):
     pr.inputs["Roughness"].default_value = float(O.get("glass_rough", 0.1))
     pr.inputs["IOR"].default_value = float(O.get("glass_ior", 1.4))
     pr.inputs["Transmission Weight"].default_value = 1.0
+    if light is not None:                    # the glass itself glows where the light is inside it
+        pr.inputs["Emission Color"].default_value = lin(O.get("glass_hue", "#8fdcff"))
+        nt.links.new(light(nt, lvl), pr.inputs["Emission Strength"])
+        m.cycles.emission_sampling = "NONE"  # a glow to look at, not 900,000 tiny lamps (lit_by_tree does the lighting)
     tr = nt.nodes.new("ShaderNodeBsdfTransparent")
     nt.links.new(lib.mix_shader(nt, mask, tr.outputs[0], pr.outputs[0]), out.inputs["Surface"])
     return m
 
 
-def leaf_mat(name, base=1.0, dim=None):
+def leaf_mat(name, base=1.0, dim=None, back=None):
     """Leaves: purple when the leaf nudges the chance up, green when down; the leaf this field lands in flashes when
-    its tree is asked (tf) and stays a little brighter."""
+    its tree is asked (tf) and stays a little brighter. Close up that brightness is a white ball, so with back(t) (tree
+    1) the light comes on inside the leaf instead: white only in its middle, the leaf's own purple round it. It dims to
+    the purple alone, with a halo, until back(t) = 1 gives the leaf the brightness of the others."""
     m, nt, out = lib.new_mat(name)
     clock = lib.value_node_clock(nt, t_end=T_END)
     vis = lib.attr(nt, "vis", "GEOMETRY").outputs["Fac"]
@@ -563,7 +579,42 @@ def leaf_mat(name, base=1.0, dim=None):
     em = nt.nodes.new("ShaderNodeEmission")
     nt.links.new(col.outputs[2], em.inputs["Color"])
     nt.links.new(s, em.inputs["Strength"])
-    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    face = em.outputs[0]
+    if back is not None:
+        def keyed(nm, fn):
+            return value_keys(nt, nm, lambda t: round(fn(t), 4), T_LEAF - 0.3, T_LEAF + 1.8)
+
+        come = lambda t: smooth(win(t, T_LEAF - 0.25, T_LEAF - 0.07))            # five frames, not a switch
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        face_on = nt.nodes.new("ShaderNodeVectorMath")
+        face_on.operation = "DOT_PRODUCT"
+        nt.links.new(geo.outputs["Normal"], face_on.inputs[0])
+        nt.links.new(geo.outputs["Incoming"], face_on.inputs[1])
+        rim = lib.math_node(nt, "SUBTRACT", 1.0, lib.math_node(nt, "MULTIPLY", face_on.outputs["Value"], face_on.outputs["Value"]))  # 0 mid-leaf, 1 at its edge
+
+        def core(nm, tight, fn):
+            return lib.math_node(nt, "MULTIPLY", lib.math_node(nt, "EXPONENT", lib.math_node(nt, "MULTIPLY", rim, -tight)), keyed(nm, fn))
+
+        inside = lib.math_node(
+            nt, "ADD", core("leaf_soft", 3.6, lambda t: float(O.get("leaf_soft", 2.1)) * come(t) * (1 - smooth(win(t, T_LEAF + 0.05, T_LEAF + 1.6)))),
+            core("leaf_hot", 12.0, lambda t: float(O.get("leaf_hot", 11.0)) * come(t) * math.exp(-3.5 * max(0.0, t - T_LEAF)) * (1 - smooth(win(t, T_LEAF + 1.1, T_LEAF + 1.6)))))
+        hot = nt.nodes.new("ShaderNodeVectorMath")      # the light's own cool white, so it thins out to lavender, not pink
+        hot.operation = "SCALE"
+        hot.inputs[0].default_value = (0.45, 0.9, 1.0)
+        nt.links.new(inside, hot.inputs["Scale"])
+        skin = nt.nodes.new("ShaderNodeMix")            # PURPLE, then the same on screen with more blue than can be shown: a halo
+        skin.data_type = "VECTOR"
+        skin.inputs[4].default_value, skin.inputs[5].default_value = [c * base for c in lin(PURPLE)[:3]], (0.6, 0.12, 2.6)
+        nt.links.new(keyed("leaf_halo", come), skin.inputs["Factor"])
+        own = nt.nodes.new("ShaderNodeVectorMath")
+        own.operation = "ADD"
+        nt.links.new(hot.outputs[0], own.inputs[0])
+        nt.links.new(skin.outputs[1], own.inputs[1])
+        em2 = nt.nodes.new("ShaderNodeEmission")
+        nt.links.new(own.outputs[0], em2.inputs["Color"])
+        face = lib.mix_shader(nt, lib.math_node(nt, "MULTIPLY", on, lib.math_node(nt, "SUBTRACT", 1.0, value_keys(nt, "back", back, 49.0, 51.3))),
+                              face, em2.outputs[0])
+    nt.links.new(face, out.inputs["Surface"])
     return m
 
 
@@ -646,35 +697,8 @@ print(f"comets: {len(th_pts)} ({sum(th_hue):.0f} from photo examples)")
 # ---- tree 1, close up: glass branches around bundles of light, the field's path, its five gates
 HG = tree_geom(TREES[0], HT, HS, 0.6, lib.rng(5), jitter=0.07)
 HERO_T0 = 24.8
-hero_pts = [[tuple(p) for p, _ in pts] for _, pts in HG["strands"]]
-hero_lvl = [lv for _, pts in HG["strands"] for _, lv in pts]
-hero_rad = [0.028 * HS * 0.82 ** lv for _, pts in HG["strands"] for _, lv in pts]
-lib.hair("tree1", hero_pts, hero_rad, grow_mat("tree1", "#b9d4ff", 0.4, 3.6, flash=6.0, decay=1.4, trunk_soft=True, dim=lambda t: 1.0 - 0.6 * smooth(win(t, 31.2, 32.6)) + 0.3 * smooth(win(t, 46.0, 49.0))),
-         attrs_point={"lvl": hero_lvl}, attrs_curve={"t0": [HERO_T0] * len(hero_pts), "tf": [tf_of[0]] * len(hero_pts)})
-# glass: one seamless body around every branch, thick at the trunk and tapering without a step at each fork; it
-# fades out before B5, where tree 1 is just the first of the 400
-g_strands = [[(p, lerp(0.3 * HS, 0.22 * HS, lv), lv) for p, lv in HG["trunk"]]]
-for a, b in HG["edges"]:
-    d = HG["dep"][a]
-    pts = [(HG["P"][a], d + 1.0)] + HG["edge"](HG["P"][a], HG["P"][b], HG["D"][a], d + 1)
-    g_strands.append([(p, 0.22 * HS * 0.76 ** d * 0.76 ** (lv - d - 1), lv) for p, lv in pts])
-glass_ob = lib.tube_union("tree1_glass", g_strands, glass_grow_mat("tree1_glass", 3.6, HERO_T0, fade=lambda t: round(1 - smooth(win(t, 47.4, 49.4)), 4)),
-                          voxel=float(O.get("voxel", 0.022)))
-print(f"tree 1 glass: {len(glass_ob.data.vertices)} vertices; tree 1 spans z {min(p.z for p in HG['P'].values()):.1f}-"
-      f"{max(p.z for p in HG['P'].values()):.1f}, x {min(p.x for p in HG['P'].values()):.1f}-{max(p.x for p in HG['P'].values()):.1f}, "
-      f"y {min(p.y for p in HG['P'].values()):.1f}-{max(p.y for p in HG['P'].values()):.1f}")
-hero_leaves = []
-for lf in HG["leaves"]:
-    v = TREES[0][lf]["v"]
-    p = HG["P"][lf]
-    hit = lf == HERO["path1"][-1]
-    hero_leaves.append({"p0": p, "p1": p, "t0": HERO_T0 + 3.0 + 0.12 * HG["dep"][lf], "dur": 0.4, "r": (0.1 + 0.22 * min(1, abs(v) / 0.45) ** 0.5) * HS * 0.4,
-                        "hue": 1.0 if v > 0 else 0.0, "tf": 42.9 if hit else 1e6})
-lib.particles("tree1_leaves", hero_leaves, leaf_mat("tree1_leaves", 1.1))
-
-# the field's path through tree 1 (real: no, yes, no, yes, yes) and the orb's climb along it
+# the field's path through tree 1 (real: no, yes, no, yes, yes)
 path_ids = HERO["path1"]
-lf_strand = next(pts for lf, pts in HG["strands"] if lf == path_ids[-1])
 clean = [(HG["trunk"][i][0], HG["trunk"][i][1]) for i in range(5)]
 for a, b in zip(path_ids, path_ids[1:]):
     clean += HG["edge"](HG["P"][a], HG["P"][b], HG["D"][a], HG["dep"][a] + 1)
@@ -689,46 +713,202 @@ def at_level(lv):
     return PATH[-1][0].copy()
 
 
-# the climb: arrive at question k (level k), stay while it is asked, move on
+# ---- the light in the tree. The orb reaches the trunk, its 107 inputs stream in and its glass melts away (T_MEET to
+#      T_IN); from then on it is a light inside the glass. It rests at question k (level k) while it is asked, then runs
+#      on up the branch which the answer picks, leaving the path lit behind it, and ends in the leaf (T_LEAF). At T_OUT
+#      it leaves the leaf and gathers into the orb again (by T_ORB) for the line of three.
+T_MEET, T_IN, T_RISE = 28.4, 30.45, 30.4
 Q_AT = [31.8, 34.0, 36.2, 38.4, 40.6]
-Q_LEAVE = [q + 1.2 for q in Q_AT]
+Q_LEAVE = [q + 0.95 for q in Q_AT]
 T_LEAF = 42.9
-climb = Scalar([(29.9, 0.22), (Q_AT[0], 1.0), (Q_LEAVE[0], 1.0), (Q_AT[1], 2.0), (Q_LEAVE[1], 2.0), (Q_AT[2], 3.0),
-                (Q_LEAVE[2], 3.0), (Q_AT[3], 4.0), (Q_LEAVE[3], 4.0), (Q_AT[4], 5.0), (Q_LEAVE[4], 5.0), (T_LEAF, PATH[-1][1])])
+T_OUT, T_ORB = 47.6, 50.4
+ENTRY = 0.28                                                       # where it goes into the trunk (z = 1.6 m)
+LIGHT = "#dcf3ff"
+STOPS = [(T_RISE, Q_AT[0], ENTRY, 1.0)] + [(Q_LEAVE[k], Q_AT[k + 1], k + 1.0, k + 2.0) for k in range(4)] + \
+    [(Q_LEAVE[4], T_LEAF, 5.0, PATH[-1][1])]
 
 
 def prog(t):
-    return 0.0 if t < 29.9 else climb(t)
+    """The light's level on the path at time t."""
+    lv = ENTRY
+    for t0, t1, l0, l1 in STOPS:
+        if t >= t0:
+            lv = lerp(l0, l1, smooth(win(t, t0, t1)))
+    return lv
 
 
-path_m = lib.new_mat("path")
-pm, pnt, pout = path_m
-pr_ = value_keys(pnt, "prog", lambda t: round(prog(t), 4), 0, T_END)
+def lit(t):
+    """How bright the light in the tree is: it fills as the inputs land, pulses at each answer, and goes into the leaf."""
+    k = smooth(win(t, 28.9, 30.35)) * (1 - smooth(win(t, T_LEAF + 0.1, T_LEAF + 1.0)))
+    return k * (1 + 0.5 * pulse(t, 30.1, 0.2, 1.0) + 0.55 * sum(pulse(t, q + 0.5, 0.08, 0.5) for q in Q_AT)
+                + 1.0 * pulse(t, T_LEAF - 0.3, 0.12, 0.7))
+
+
+path_fade = lambda t: 1 - smooth(win(t, 47.0, 49.5))
+# the path behind it: lit but quiet while the light climbs, then all of it bright once the leaf is found
+trail_k = lambda t: smooth(win(t, 30.2, 31.2)) * lerp(1.0, float(O.get("trail_end", 4.6)), smooth(win(t, T_LEAF, T_LEAF + 1.1))) * path_fade(t)
+
+
+def head_dir(t):
+    a, b = at_level(prog(t) - 0.12), at_level(prog(t) + 0.12)
+    return (b - a).normalized()
+
+
+size_at = lambda t: 0.86 ** max(0.0, prog(t) - 1)                  # the light shrinks with the branches it is in
+fill = lambda t: 1 - smooth(win(t, 30.2, 31.2))                    # 1 while the inputs land all along the trunk's foot
+
+
+def head_glow(nt, fibre=None):
+    """1 at the light, falling off softly around it: along the branch (a little ahead, further behind) and across it.
+    fibre: 0..1 per strand; each carries the light a little further or less far, so its ends are streaks, not a cut."""
+    def vec(name, fn):
+        c = nt.nodes.new("ShaderNodeCombineXYZ")
+        for i, ax in enumerate("XYZ"):
+            nt.links.new(value_keys(nt, f"{name}_{ax}", lambda t, i=i: round(fn(t)[i], 4), T_MEET, T_LEAF + 1.2), c.inputs[ax])
+        return c.outputs[0]
+
+    def vm(op, x, y):
+        n = nt.nodes.new("ShaderNodeVectorMath")
+        n.operation = op
+        nt.links.new(x, n.inputs[0])
+        nt.links.new(y, n.inputs[1])
+        return n.outputs["Value"] if op == "DOT_PRODUCT" else n.outputs["Vector"]
+
+    def over(x, name, fn):
+        q = lib.math_node(nt, "DIVIDE", x, value_keys(nt, name, lambda t: round(fn(t), 4), T_MEET, T_LEAF + 1.2))
+        return lib.math_node(nt, "MULTIPLY", q, q)
+
+    geo = nt.nodes.new("ShaderNodeNewGeometry").outputs["Position"]
+    d = vm("SUBTRACT", geo, vec("head", lambda t: at_level(prog(t))))
+    along = vm("DOT_PRODUCT", d, vec("dir", head_dir))
+    across = lib.math_node(nt, "SQRT", lib.math_node(nt, "MAXIMUM", lib.math_node(
+        nt, "SUBTRACT", vm("DOT_PRODUCT", d, d), lib.math_node(nt, "MULTIPLY", along, along)), 0.0))
+    if fibre is not None:
+        along = lib.math_node(nt, "ADD", along, lib.math_node(nt, "MULTIPLY", lib.math_node(nt, "SUBTRACT", fibre, 0.5), value_keys(
+            nt, "streak", lambda t: round(0.75 * size_at(t), 4), T_MEET, T_LEAF + 1.2)))
+    q = lib.math_node(nt, "ADD", over(across, "r_across", lambda t: 0.62 * size_at(t) ** 0.5), lib.math_node(
+        nt, "ADD", over(lib.math_node(nt, "MAXIMUM", along, 0.0), "l_ahead", lambda t: lerp(0.42 * size_at(t), 0.6, fill(t))),
+        over(lib.math_node(nt, "MINIMUM", along, 0.0), "l_behind", lambda t: lerp(0.68 * size_at(t), 0.6, fill(t)))))
+    g = lib.math_node(nt, "EXPONENT", lib.math_node(nt, "MULTIPLY", lib.math_node(
+        nt, "SUBTRACT", lib.math_node(nt, "SQRT", lib.math_node(nt, "ADD", q, 0.06)), 0.245), -1.6))
+    return lib.math_node(nt, "MULTIPLY", g, value_keys(nt, "lit", lambda t: round(lit(t), 4), T_MEET, T_LEAF + 1.2))
+
+
+def trail(nt, lvl):
+    """1 on the part of the path the light has been through."""
+    x = lib.math_node(nt, "SUBTRACT", value_keys(nt, "prog", lambda t: round(prog(t), 4), T_MEET, T_LEAF + 0.2), lvl)
+    on = lib.math_node(nt, "DIVIDE", lib.math_node(nt, "ADD", x, 0.02), 0.08, clamp=True)
+    return lib.math_node(nt, "MULTIPLY", on, value_keys(nt, "trail", lambda t: round(trail_k(t), 4), T_MEET, 50.0))
+
+
+def strand_light(nt, lvl):
+    onp, fib = (lib.attr(nt, n, "GEOMETRY").outputs["Fac"] for n in ("onp", "fib"))
+    each = lib.math_node(nt, "ADD", lib.math_node(nt, "MULTIPLY", fib, 1.2), 0.4)      # fibres of light, not one flat band
+    return lib.math_node(nt, "MULTIPLY", each, lib.math_node(
+        nt, "ADD", lib.math_node(nt, "MULTIPLY", head_glow(nt, fib), float(O.get("k_strand", 4.5))),
+        lib.math_node(nt, "MULTIPLY", lib.math_node(nt, "MULTIPLY", trail(nt, lvl), onp), float(O.get("k_strail", 0.22)))))
+
+
+hero_pts = [[tuple(p) for p, _ in pts] for _, pts in HG["strands"]]
+hero_lvl = [lv for _, pts in HG["strands"] for _, lv in pts]
+hero_rad = [0.028 * HS * 0.82 ** lv for _, pts in HG["strands"] for _, lv in pts]
+hero_fib = [fr.random() for fr in [lib.rng(17)] for _ in hero_pts]
+hero_onp = []                                                      # 1 where a strand runs along the field's path
+for lf, pts in HG["strands"]:
+    chain = [lf]
+    while HG["par"][chain[-1]] is not None:
+        chain.append(HG["par"][chain[-1]])
+    same = 0
+    for x, y in zip(chain[::-1], path_ids):
+        if x != y:
+            break
+        same += 1
+    hero_onp += [c01(1 - (lv - same) * 7.0) for _, lv in pts]
+lib.hair("tree1", hero_pts, hero_rad, grow_mat("tree1", "#b9d4ff", 0.4, 3.6, flash=6.0, decay=1.4, trunk_soft=True, light=strand_light, dim=lambda t: 1.0 - 0.6 * smooth(win(t, 31.2, 32.6)) + 0.3 * smooth(win(t, 46.0, 49.0))),
+         attrs_point={"lvl": hero_lvl, "onp": hero_onp},
+         attrs_curve={"t0": [HERO_T0] * len(hero_pts), "tf": [tf_of[0]] * len(hero_pts), "fib": hero_fib})
+# glass: one seamless body around every branch, thick at the trunk and tapering without a step at each fork; it
+# fades out before B5, where tree 1 is just the first of the 400
+g_strands = [[(p, lerp(0.3 * HS, 0.22 * HS, lv), lv) for p, lv in HG["trunk"]]]
+for a, b in HG["edges"]:
+    d = HG["dep"][a]
+    pts = [(HG["P"][a], d + 1.0)] + HG["edge"](HG["P"][a], HG["P"][b], HG["D"][a], d + 1)
+    g_strands.append([(p, 0.22 * HS * 0.76 ** d * 0.76 ** (lv - d - 1), lv) for p, lv in pts])
+glass_ob = lib.tube_union("tree1_glass", g_strands, glass_grow_mat(
+    "tree1_glass", 3.6, HERO_T0, fade=lambda t: round(1 - smooth(win(t, 47.4, 49.4)), 4),
+    light=lambda nt, lvl: lib.math_node(nt, "MULTIPLY", head_glow(nt), float(O.get("k_glass", 0.75)))), voxel=float(O.get("voxel", 0.022)))
+print(f"tree 1 glass: {len(glass_ob.data.vertices)} vertices; tree 1 spans z {min(p.z for p in HG['P'].values()):.1f}-"
+      f"{max(p.z for p in HG['P'].values()):.1f}, x {min(p.x for p in HG['P'].values()):.1f}-{max(p.x for p in HG['P'].values()):.1f}, "
+      f"y {min(p.y for p in HG['P'].values()):.1f}-{max(p.y for p in HG['P'].values()):.1f}")
+hero_leaves = []
+for lf in HG["leaves"]:
+    v = TREES[0][lf]["v"]
+    p = HG["P"][lf]
+    hit = lf == HERO["path1"][-1]
+    hero_leaves.append({"p0": p, "p1": p, "t0": HERO_T0 + 3.0 + 0.12 * HG["dep"][lf], "dur": 0.4, "r": (0.1 + 0.22 * min(1, abs(v) / 0.45) ** 0.5) * HS * 0.4,
+                        "hue": 1.0 if v > 0 else 0.0, "tf": T_LEAF - 0.25 if hit else 1e6})
+lib.particles("tree1_leaves", hero_leaves, leaf_mat("tree1_leaves", 1.1, back=lambda t: round(smooth(win(t, 49.4, 51.2)), 4)))
+
+# the filament along the path: white-hot at the light, a quieter line where it has been, nothing ahead of it
+pm, pnt, pout = lib.new_mat("path")
 plv = lib.attr(pnt, "lvl", "GEOMETRY").outputs["Fac"]
-pmask = lib.math_node(pnt, "LESS_THAN", plv, pr_)
-ptip = lib.math_node(pnt, "EXPONENT", lib.math_node(pnt, "MULTIPLY", lib.math_node(pnt, "SUBTRACT", pr_, plv), -4.0))
+ps = lib.math_node(pnt, "ADD", lib.math_node(pnt, "MULTIPLY", head_glow(pnt), float(O.get("k_path", 6.0))),
+                   lib.math_node(pnt, "MULTIPLY", trail(pnt, plv), float(O.get("k_trail", 0.75))))
 pem = pnt.nodes.new("ShaderNodeEmission")
 pem.inputs["Color"].default_value = lin("#d6e8ff")
-pfade = value_keys(pnt, "pfade", lambda t: round(1 - smooth(win(t, 47.0, 49.5)), 4), 46.5, 50.0)
-pnt.links.new(lib.math_node(pnt, "MULTIPLY", lib.math_node(pnt, "MULTIPLY", lib.math_node(pnt, "ADD", 1.0, lib.math_node(pnt, "MULTIPLY", ptip, 2.0)), 5.0), pfade), pem.inputs["Strength"])
+pnt.links.new(ps, pem.inputs["Strength"])
 ptr = pnt.nodes.new("ShaderNodeBsdfTransparent")
-# as it fades it turns see-through (dimmed light alone would leave an opaque black line)
-pvis = lib.math_node(pnt, "MULTIPLY", pmask, lib.math_node(pnt, "MULTIPLY", pfade, 3.0, clamp=True))
-pnt.links.new(lib.mix_shader(pnt, pvis, ptr.outputs[0], pem.outputs[0]), pout.inputs["Surface"])
+# where there's little light it turns see-through (dimmed light alone would leave an opaque black line)
+pnt.links.new(lib.mix_shader(pnt, lib.math_node(pnt, "MULTIPLY", ps, 2.5, clamp=True), ptr.outputs[0], pem.outputs[0]), pout.inputs["Surface"])
 lib.hair("tree1_path", [[tuple(p) for p, _ in PATH]], [0.06 * HS * 0.85 ** lv for _, lv in PATH], pm, attrs_point={"lvl": [lv for _, lv in PATH]})
+
+# and it shines on the fields around the tree's foot: worked out in their material (a soft lamp at the light, no shadows).
+# A real lamp would need to ignore the glass around it, and that (Cycles' shadow linking) made every frame 3x slower
+def lit_by_tree(m, k):
+    nt = m.node_tree
+    pr = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    base, glow_, nrm = (pr.inputs[x].links[0].from_socket for x in ("Base Color", "Emission Color", "Normal"))
+
+    def vm(op, x, y, out="Vector"):
+        n = nt.nodes.new("ShaderNodeVectorMath")
+        n.operation = op
+        for i, v in enumerate((x, y)):
+            if isinstance(v, tuple):
+                n.inputs[i].default_value = v
+            elif op == "SCALE" and i == 1:
+                nt.links.new(v, n.inputs["Scale"])
+            else:
+                nt.links.new(v, n.inputs[i])
+        return n.outputs[out]
+
+    at = nt.nodes.new("ShaderNodeCombineXYZ")
+    for i, ax in enumerate("XYZ"):
+        nt.links.new(value_keys(nt, "lamp_" + ax, lambda t, i=i: round(at_level(prog(t))[i], 4), T_MEET, T_LEAF + 1.2), at.inputs[ax])
+    d = vm("SUBTRACT", at.outputs[0], nt.nodes.new("ShaderNodeNewGeometry").outputs["Position"])
+    r2 = lib.math_node(nt, "ADD", vm("DOT_PRODUCT", d, d, "Value"), 0.2)
+    facing = lib.math_node(nt, "MAXIMUM", vm("DOT_PRODUCT", nrm, d, "Value"), 0.0)
+    e = lib.math_node(nt, "MULTIPLY", lib.math_node(nt, "DIVIDE", facing, lib.math_node(nt, "POWER", r2, 1.5)),
+                      value_keys(nt, "lamp", lambda t: round(k * lit(t), 3), T_MEET, T_LEAF + 1.2))
+    soil = vm("ADD", base, (0.02, 0.02, 0.02))             # its own colour and a little neutral sheen
+    nt.links.new(vm("ADD", glow_, vm("SCALE", vm("MULTIPLY", soil, (0.72, 0.91, 1.0)), e)), pr.inputs["Emission Color"])
+
+
+for m_ in (tiles_ob.data.materials[0], HERO_F.data.materials[0]):
+    lit_by_tree(m_, float(O.get("k_lamp", 16.5)))
 
 gate_m = lib.emit_mat("gate", WHITE, 4.5)
 gates = []
+gate_r = lambda k: float(O.get("gate_r", 0.68)) * HS * 0.86 ** k
 for k, nid in enumerate(path_ids[:-1]):
     p = HG["P"][nid]
     din = (p - HG["P"][HG["par"][nid]]).normalized() if HG["par"][nid] is not None else Vector((0, 0, 1))
-    gt = lib.torus(f"gate_{k}", 0.95 * HS * 0.86 ** k, 0.022 * HS, gate_m)
+    gt = lib.torus(f"gate_{k}", gate_r(k), 0.02 * HS, gate_m)
     gt.location = p
     gt.rotation_mode = "QUATERNION"
     gt.rotation_quaternion = din.to_track_quat("Z", "Y")
     a = Q_AT[k]
-    glow_keys(gt, lambda t, a=a, k=k: (smooth(win(t, a - 0.45, a - 0.05)) * (1 + 1.6 * pulse(t, a + 0.55, 0.06, 0.4)))
-              * (1 - 0.9 * smooth(win(t, Q_LEAVE[k] + 0.2, Q_LEAVE[k] + 0.9))) * (1 - smooth(win(t, 47.0, 49.0))), 0, 49.1)
+    glow_keys(gt, lambda t, a=a, k=k: float(O.get("k_gate", 0.5)) * (smooth(win(t, a - 0.45, a - 0.05)) * (1 + 1.6 * pulse(t, a + 0.5, 0.06, 0.4)))
+              * (1 - 0.85 * smooth(win(t, Q_LEAVE[k] + 0.2, Q_LEAVE[k] + 0.9))) * (1 - smooth(win(t, 47.0, 49.0))), 0, 49.1)
     gates.append(gt)
 
 # ================================================================ the orb's journey, and two more orbs for B5
@@ -738,12 +918,57 @@ to_tree = Spline([(21.6, ORB_O), (24.6, Vector((0.6, 4.6, 4.8))), (27.6, Vector(
 to_line = Spline([(47.6, leaf_pt), (49.4, leaf_pt + Vector((-1.5, -4.0, 3.5))), (51.2, LINE["unplanted"])])
 
 
+def hermite(t, t0, p0, v0, t1, p1, v1):
+    dt = t1 - t0
+    x = c01((t - t0) / dt)
+    return (2 * x ** 3 - 3 * x ** 2 + 1) * p0 + (x ** 3 - 2 * x ** 2 + x) * dt * v0 + (-2 * x ** 3 + 3 * x ** 2) * p1 + (x ** 3 - x ** 2) * dt * v1
+
+
+def cyl(p):
+    """Radius, angle and height of a point around tree 1's trunk."""
+    return math.hypot(p.x - HT.x, p.y - HT.y), math.atan2(p.y - HT.y, p.x - HT.x), p.z
+
+
+def uncyl(r, th, z):
+    return Vector((HT.x + r * math.cos(th), HT.y + r * math.sin(th), z))
+
+
+def near_angle(th, ref):
+    while th - ref > math.pi:
+        th -= 2 * math.pi
+    while th - ref < -math.pi:
+        th += 2 * math.pi
+    return th
+
+
+# into the trunk: from its flight (same place and speed at 27.6 s) the orb swings to the trunk's left side and sinks in
+_p, _v = to_tree(27.6), (to_tree(27.602) - to_tree(27.598)) / 0.004
+_r0, _th0, _z0 = cyl(_p)
+_vr = ((_p.x - HT.x) * _v.x + (_p.y - HT.y) * _v.y) / _r0
+_vth = ((_p.x - HT.x) * _v.y - (_p.y - HT.y) * _v.x) / _r0 ** 2
+T_SIDE, T_AXIS = 28.85, 30.3
+Z_IN = at_level(ENTRY).z
+SIDE = (1.62, -2.72, 2.15)                                         # beside the trunk: radius, angle, height
+
+
+def into_trunk(t):
+    if t < T_SIDE:
+        r, th, z = (hermite(t, 27.6, a_, va, T_SIDE, b_, vb) for a_, va, b_, vb in
+                    ((_r0, _vr, SIDE[0], -0.45), (_th0, _vth, SIDE[1], -0.6), (_z0, _v.z, SIDE[2], -0.4)))
+    else:
+        r, th, z = (hermite(t, T_SIDE, a_, va, T_AXIS, b_, 0.0) for a_, va, b_ in
+                    ((SIDE[0], -0.45, 0.0), (SIDE[1], -0.6, SIDE[1] - 0.5), (SIDE[2], -0.4, Z_IN)))
+    return uncyl(r, th, z)
+
+
 def orb_pos(t):
     if t < 21.6:
         return ORB_O.copy()
-    if t < 29.9:
+    if t < 27.6:
         return to_tree(t)
-    if t < 47.6:
+    if t < T_RISE:
+        return into_trunk(t)
+    if t < T_OUT:
         return at_level(prog(t))
     return to_line(t)
 
@@ -751,8 +976,73 @@ def orb_pos(t):
 keys(orbA, "location", orb_pos, 21.5, T_END)
 spin = lambda t: 0.0 if t < 19.0 else 0.55 * (t - 19.0) - 0.55 * 0.5 * (1 - smooth(win(t, 19.0, 20.0))) * min(1.0, (t - 19.0))
 keys(orbA, "rotation_euler", lambda t: (0.0, 0.0, spin(t)), 18.9, T_END)
-# the climb leaves a short flash at each answer and at the leaf
-keys(coreA, '["glow"]', lambda t: round(smooth(win(t, 18.3, 19.2)) * (1 + 0.8 * sum(pulse(t, q + 0.55, 0.06, 0.35) for q in Q_AT) + 1.5 * pulse(t, T_LEAF, 0.08, 0.6)), 4), 19.3, 48.0)
+
+
+def in_world(p, t):
+    """A point fixed to the orb, in the world at time t, and back."""
+    return orb_pos(t) + Quaternion((0, 0, 1), spin(t)) @ p
+
+
+def in_orb(p, t):
+    return Quaternion((0, 0, 1), -spin(t)) @ (p - orb_pos(t))
+
+
+# its 107 inputs stream into the trunk, the nearest first: each winds round it on the way in, brightens as it gets there
+# and is light once it's inside; from T_OUT they fly out of the leaf after the light and gather round it again
+mr_ = lib.rng(41)
+near_first = sorted(toksA, key=lambda q: cyl(in_world(q[2], 28.6))[0] + mr_.uniform(0, 0.5))
+for n, (i, tk, slot) in enumerate(near_first):
+    ta = T_MEET + (T_IN - T_MEET - 0.95) * (n / len(toksA)) ** 0.85 + mr_.uniform(0, 0.1)
+    dur = mr_.uniform(0.7, 0.85)
+    e_ = 0.01
+    r0, th0, z0 = cyl(in_world(slot, ta))
+    r1, th1, z1 = cyl(in_world(slot, ta + e_))
+    vr, vth, vz = (r1 - r0) / e_, (near_angle(th1, th0) - th0) / e_, (z1 - z0) / e_
+    vth = max(-2.0, min(2.0, vth))
+    turn_, zin = -mr_.uniform(1.4, 3.0), Z_IN + mr_.uniform(-0.75, 0.85)
+
+    def fly_in(t, ta=ta, dur=dur, r0=r0, th0=th0, z0=z0, vr=vr, vth=vth, vz=vz, turn_=turn_, zin=zin, slot=slot):
+        if t <= ta:
+            return slot
+        te = ta + dur
+        w = uncyl(max(0.0, hermite(t, ta, r0, vr, te, 0.0, -0.9 * r0 / dur)), hermite(t, ta, th0, vth, te, th0 + turn_, 1.3 * turn_ / dur),
+                  hermite(t, ta, z0, vz, te, zin, 0.0))
+        return in_orb(w, t)
+
+    def in_scale(t, ta=ta, dur=dur, fly_in=fly_in):
+        u = win(t, ta, ta + dur)
+        r = cyl(in_world(Vector(fly_in(t)), t))[0]
+        return max(1e-3, lerp(1.0, smooth(win(r, 0.1, 1.0)), smooth(win(u, 0.0, 0.35))) * (1 - smooth(win(u, 0.9, 1.0))))
+
+    keys(tk, "location", fly_in, T_MEET - 0.1, ta + dur + 0.05)
+    keys(tk, "scale", lambda t, f=in_scale: [round(f(t), 4)] * 3, T_MEET - 0.1, ta + dur + 0.05)
+    glow_keys(tk, lambda t, ta=ta, dur=dur: 1 + 2.4 * smooth(win(t, ta + 0.15 * dur, ta + 0.8 * dur)), T_MEET - 0.1, ta + dur + 0.05)
+    # out of the leaf
+    tb = T_OUT + 0.1 + 1.45 * mr_.random() ** 1.2
+    db = mr_.uniform(0.95, 1.2)
+    ph, wide = mr_.uniform(0, 6.283), mr_.uniform(0.12, 0.42)
+
+    def fly_out(t, tb=tb, db=db, ph=ph, wide=wide, slot=slot):
+        u = smoother(win(t, tb, tb + db))
+        if u >= 1:
+            return slot
+        p0 = in_orb(leaf_pt, t)
+        ax = (slot - p0).normalized()                       # winding round the line from the leaf to its place
+        n1 = ax.orthogonal().normalized()
+        n2 = ax.cross(n1)
+        a_ = ph + 4.5 * u
+        return p0.lerp(slot, u) + (n1 * math.cos(a_) + n2 * math.sin(a_)) * wide * math.sin(math.pi * u)
+
+    keys(tk, "location", fly_out, T_OUT - 0.1, T_ORB)
+    keys(tk, "scale", lambda t, tb=tb, db=db: [round(max(1e-3, smooth(win(t, tb, tb + 0.45 * db))), 4)] * 3, T_OUT - 0.1, T_ORB)
+    glow_keys(tk, lambda t, tb=tb, db=db: 1 + 2.4 * (1 - smooth(win(t, tb + 0.4 * db, tb + db))), T_OUT - 0.1, T_ORB)
+# its glass is drawn into the trunk like a drop (narrower, taller) and is gone; its core stretches into the light
+keys(shellA, '["alpha"]', lambda t: round((1 - smooth(win(t, 29.2, 30.1))) if t < 40 else smooth(win(t, T_OUT + 1.2, T_OUT + 2.4)), 4), 28.0, T_ORB)
+keys(shellA, "scale", lambda t: (1, 1, 1) if t > 40 else [lerp(1.0, b_, smooth(win(t, 29.0, 30.2))) for b_ in (0.4, 0.4, 1.15)], 28.0, T_ORB)
+keys(coreA, "scale", lambda t: [lerp(1.0, b_, smooth(win(t, 29.4, 30.3))) for b_ in (0.7, 0.7, 3.0)] if t < 40
+     else [lerp(0.5, 1.0, smooth(win(t, T_OUT, T_OUT + 0.8)))] * 3, 28.0, T_ORB)
+keys(coreA, '["glow"]', lambda t: round(smooth(win(t, 18.3, 19.2)) if t < 28 else 1 - smooth(win(t, 29.9, 30.4)) if t < 40
+                                        else smooth(win(t, T_OUT - 0.05, T_OUT + 0.25)) * (1 + 1.2 * pulse(t, T_OUT + 0.1, 0.15, 0.9)), 4), 19.3, T_ORB)
 
 orbs = {"unplanted": orbA}
 for key_, seed in (("planted", 7), ("hard", 9)):
@@ -818,9 +1108,17 @@ def shown(ob, t_on, t_off=None):
         ob.keyframe_insert("hide_render", frame=int(t_off * FPS) + 1)
 
 
+def hidden(ob, t_off, t_on):
+    for f, v in ((0, False), (int(t_off * FPS), True), (int(t_on * FPS), False)):
+        ob.hide_render = v
+        ob.keyframe_insert("hide_render", frame=f)
+
+
 for ob in bpy.data.objects:
     n = ob.name
-    if n.startswith(("pass_", "bead_", "bar_", "typical_")):
+    if n.startswith("orbA_"):
+        hidden(ob, T_IN + 0.15, T_OUT - 0.05)
+    elif n.startswith(("pass_", "bead_", "bar_", "typical_")):
         shown(ob, 0.0, 17.8)
     elif n.startswith("ghost_"):
         shown(ob, 9.3, 13.0)
@@ -855,23 +1153,28 @@ B3 = Spline([(21.0, (-2.0, -7.0, 3.9)), (23.4, (-15.0, -30.0, 18.0)), (26.6, (-1
 B3L = Spline([(21.0, (0.0, 1.4, 3.05)), (23.4, (0.0, 2.0, 0.0)), (26.6, (0.0, 14.0, 7.5)), (28.4, (0.0, 13.0, 5.0)), (29.9, (0.0, 13.0, 2.3))])
 
 
-def b4_stop(lv, side=11.0, drop=-1.2):
-    p = at_level(lv)
-    rv = Vector((p.x - HT.x, p.y - HT.y, 0.0))
-    dflt = Vector((-0.62, -0.78, 0.0))
-    d = (dflt + rv.normalized() * min(1.0, rv.length / 2.5)).normalized() if rv.length > 1e-3 else dflt
-    return p + d * side + Vector((0, 0, drop))
+# B4: the camera follows the light up the tree. It looks at where the light is, averaged over about a second: the light
+# runs ahead, the camera rises after it, and both are nearly still while a question is asked. All the while it goes
+# slowly round the tree (ORBIT: its direction from the light, in degrees), on the side with no branch in the way.
+LAG, WIDE, NEAR = 0.3, 1.0, float(O.get("side", 9.6))
+KERNEL = [(LAG + WIDE * (j / 12 - 1), 1 + math.cos(math.pi * (j / 12 - 1))) for j in range(1, 24)]     # (seconds back, weight)
+ORBIT = Scalar([(29.9, -128.0), (31.5, -127.0), (34.5, -97.0), (38.0, -104.0), (43.2, -111.0)])
+END4, END4L = Vector((-15.5, -14.0, 16.5)), Vector((0.0, 11.0, 13.2))
 
 
-b4_keys = [(29.9, B3(29.9))]
-b4_look = [(29.9, B3L(29.9))]
-for k in range(5):
-    b4_keys.append((Q_AT[k] + 0.3, b4_stop(k + 1.0)))
-    b4_look.append((Q_AT[k] + 0.3, at_level(k + 1.0) + Vector((0, 0, 0.6))))
-# after the leaf: pull back to the whole tree with the orb at its top, then rise with the orb to the line of three
-b4_keys += [(T_LEAF + 0.4, b4_stop(PATH[-1][1], 11.5, -0.8)), (46.8, Vector((-15.5, -14.0, 16.5)))]
-b4_look += [(T_LEAF + 0.4, leaf_pt), (46.8, Vector((0.0, 11.0, 13.2)))]
-B4, B4L = Spline(b4_keys), Spline(b4_look)
+def b4(t, off, start, end):
+    """From where B3 ends, after the light up to the leaf, then back to the whole tree with the lit path in it."""
+    mid = sum((at_level(prog(t - back)) * w_ for back, w_ in KERNEL), Vector()) / sum(w_ for _, w_ in KERNEL)
+    return start.lerp(mid + off, smoother(win(t, 29.9, 32.0))).lerp(end, smoother(win(t, T_LEAF + 0.2, 46.8)))
+
+
+def b4_off(t):
+    q = math.radians(ORBIT(t))
+    return Vector((math.cos(q) * NEAR, math.sin(q) * NEAR, -1.1))
+
+
+B4 = lambda t: b4(t, b4_off(t), B3(29.9), END4)
+B4L = lambda t: b4(t, Vector((0, 0, 0.35)), B3L(29.9), END4L)
 B5 = Spline([(46.8, (-15.5, -14.0, 16.5)), (49.0, (-11.0, -19.0, 22.5)), (50.0, (-3.0, -18.5, 30.0)), (51.6, tuple(CAM_B5)),
              (60.0, (-1.0, -27.0, 34.0))])
 B5L = Spline([(46.8, (0.0, 11.0, 13.2)), (49.0, (-1.0, 12.0, 15.0)), (50.0, (0.0, 30.0, 10.0)), (51.6, (0.0, 62.0, 5.0)),
@@ -897,9 +1200,7 @@ def cfocus(t):
         return Vector((0.0, -0.8, 0.62)).lerp(Vector((0.0, 1.0, 0.8)), smooth(win(t, 2.0, 4.0)))
     if t < 21.0:
         return Vector((0.0, 1.0, 0.8)).lerp(Vector((0.0, ROWY, 2.8)), smooth(win(t, 4.0, 7.5))).lerp(ORB_O, smooth(win(t, 17.0, 19.0)))
-    if t < 48.0:
-        return orb_pos(t)
-    return LINE["unplanted"].lerp(LINE["planted"], 0.5)
+    return orb_pos(t).lerp(LINE["unplanted"].lerp(LINE["planted"], 0.5), smooth(win(t, 47.8, 50.4)))
 
 
 cam.shoot(cpos, clook, lens, fstop, cfocus, 0.0, T_END)
@@ -952,16 +1253,15 @@ labels["forest"]["side"] = "l"
 print(f"labels: examples at {tuple(round(c, 1) for c in ex_pt)}, forest at {tuple(round(c, 1) for c in forest_pt)}")
 for k, st in enumerate(HERO["steps1"]):
     nid = path_ids[k]
-    tq = Q_AT[k] + 0.3                     # beside the orb, just outside its gate (to the camera's right)
+    tq = Q_AT[k] + 0.5                     # beside the light, just outside its gate (to the camera's right)
     right = (clook(tq) - cpos(tq)).normalized().cross(Vector((0, 0, 1))).normalized()
-    off = right * (0.95 * HS * 0.86 ** k + 0.45) + Vector((0, 0, 0.25))
+    off = right * (gate_r(k) + 0.4) + Vector((0, 0, 0.2))
     lab(f"q{k + 1}", st["q"], f"below {st['lt']:.1f} dB?   this field: {st['v']:.1f}  →  {st['a']}",
-        lambda t, nid=nid, k=k, off=off: (HG["P"][nid] + off, smooth(win(t, Q_AT[k] - 0.2, Q_AT[k] + 0.1)) * (1 - smooth(win(t, Q_LEAVE[k] + 0.3, Q_LEAVE[k] + 0.7)))))
+        lambda t, nid=nid, k=k, off=off: (HG["P"][nid] + off, smooth(win(t, Q_AT[k] - 0.05, Q_AT[k] + 0.25)) * (1 - smooth(win(t, Q_AT[k] + 1.5, Q_AT[k] + 1.9)))))
     labels[f"q{k + 1}"]["side"] = "r"
-_r = (clook(T_LEAF + 0.4) - cpos(T_LEAF + 0.4)).normalized().cross(Vector((0, 0, 1))).normalized()
-leaf_lab_pt = leaf_pt + _r * 1.35 + Vector((0, 0, 0.15))           # beside the orb at the leaf, not on it
+leaf_lab_pt = leaf_pt + Vector((0, 0, 0.34))                       # from the leaf's top, up over the leaf beside it
 lab("leaf", "Tree 1 nudges the chance up", "", lambda t: (leaf_lab_pt, smooth(win(t, T_LEAF + 0.2, T_LEAF + 0.6)) * (1 - smooth(win(t, 46.6, 47.4)))))
-labels["leaf"]["side"] = "r"
+labels["leaf"].update(side="r", lift=92)
 for e in EX:
     lab("orb_" + e["key"], e["title"], "", lambda t, e=e: (LINE[e["key"]] + Vector((0, 0, -2.3)), smooth(win(t, 51.0, 51.6))))
     lab("pct_" + e["key"], "", "", lambda t, e=e: (LINE[e["key"]] + Vector((0, 0, 2.2)), smooth(win(t, 51.0, 51.6))))
@@ -975,6 +1275,8 @@ j["passes"] = {"t": T_PASS, "d": [fmt(d) for d in DATES]}
 j["values"]["tree"] = [int(c01((f / FPS - T_WAVE0) / (T_WAVE1 - T_WAVE0)) * 400) for f in range(int(T_END * FPS) + 1)]
 anc.write_text(json.dumps(j, separators=(",", ":")))
 print("anchors ->", anc)
+if "track" in O:                                           # (for tests) where the light is in the picture, every 3rd frame
+    print("TRACK", json.dumps({f / FPS: cam.project(f, orb_pos(f / FPS)) for f in range(int(27.6 * FPS), int(51.2 * FPS) + 1, 3)}))
 
 # ================================================================ render
 for nm in [x for x in O.get("hide", "").split(",") if x]:        # (for tests) leave named objects out

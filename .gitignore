@@ -54,3 +54,4 @@ docs/video/**/*.mp4
 # screenshots from browser checks
 /shots/
 /c3d_*.png
+arbiter/*.mp4
